@@ -5,6 +5,11 @@
  * unpinned npx packages, and a skill pinned to an older CLI than the Record
  * button would behave differently in the same session.
  *
+ * The minimum CLI version the Record button needs (MIN_VERSION in
+ * register.tsx) must match the "or later" wording in the docs, and no skill
+ * may offer a feature that needs a CLI newer than the pinned npx fallback
+ * without saying that the fallback lacks it.
+ *
  * When a new @clipy/cli is released, bump every pin in plugins/ together.
  */
 import assert from "node:assert/strict";
@@ -21,6 +26,16 @@ function walk(dir) {
     if (name === "node_modules") return [];
     return statSync(path).isDirectory() ? walk(path) : [path];
   });
+}
+
+/** Compares "1.2.3" style versions as numbers, so 0.9.0 sorts below 0.21.0. */
+function compareVersions(a, b) {
+  const x = a.split(".").map(Number);
+  const y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (x[i] !== y[i]) return x[i] - y[i];
+  }
+  return 0;
 }
 
 const files = walk(pluginsDir).filter((f) => /\.(md|tsx?|json|mjs|js)$/.test(f));
@@ -40,6 +55,48 @@ for (const file of files) {
     const name = spec.slice(0, at);
     if (!versions.has(name)) versions.set(name, new Set());
     versions.get(name).add(`${version} (${rel})`);
+  }
+}
+
+// The minimum CLI version the Record button needs, and every place the docs
+// repeat it, must agree.
+const registerFile = "plugins/clipy-record/hooks/register.tsx";
+const minVersion = readFileSync(join(root, registerFile), "utf8").match(
+  /MIN_VERSION\s*=\s*'(\d+\.\d+\.\d+)'/,
+)?.[1];
+if (!minVersion) {
+  problems.push(`${registerFile}: could not find MIN_VERSION`);
+} else {
+  const minDocs = [
+    ["plugins/clipy-record/README.md", /needs version\s+(\d+\.\d+\.\d+)\s+or later/],
+    ["plugins/record/skills/record/SKILL.md", /when the version is\s+(\d+\.\d+\.\d+)\s+or later/],
+  ];
+  for (const [rel, pattern] of minDocs) {
+    const found = readFileSync(join(root, rel), "utf8").match(pattern)?.[1];
+    if (found !== minVersion) {
+      problems.push(
+        `${rel}: says ${found ?? "no version"} or later, but MIN_VERSION in ${registerFile} is ${minVersion}`,
+      );
+    }
+  }
+}
+
+// A skill that mentions "CLI X.Y.Z or later" for a feature newer than the
+// pinned npx fallback must say, on the same line, that the fallback lacks it.
+const pinnedVersions = [...new Set([...(versions.get("@clipy/cli") ?? [])].map((v) => v.split(" ")[0]))];
+if (pinnedVersions.length > 0) {
+  const lowestPin = pinnedVersions.sort(compareVersions)[0];
+  for (const file of files) {
+    const rel = relative(root, file);
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      for (const m of line.matchAll(/CLI (\d+\.\d+\.\d+) or later/g)) {
+        if (compareVersions(m[1], lowestPin) > 0 && !/fallback/i.test(line)) {
+          problems.push(
+            `${rel}: mentions CLI ${m[1]} or later, but the npx fallback pins ${lowestPin}; say that the fallback lacks it`,
+          );
+        }
+      }
+    }
   }
 }
 
